@@ -1,0 +1,825 @@
+cat << 'EOF' > bot.py
+import os
+import re
+import json
+import time
+from datetime import datetime
+from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
+
+# প্রধান অ্যাডমিন আইডি (যিনি অন্য অ্যাডমিনদের নিয়ন্ত্রণ করতে পারবেন)
+SUPER_ADMIN_ID = 7059139031
+
+# ডাটাবেস ও কনফিগ ফাইলসমূহ
+FB_DATA_FILE = "fb_countries.json"
+WA_DATA_FILE = "wa_countries.json"
+CONFIG_FILE = "bot_config.json"
+STATS_FILE = "user_stats.json"
+USERS_FILE = "bot_users.json"
+ADMINS_FILE = "bot_admins.json"
+TRAFFIC_FILE = "traffic_stats.json"
+LIVE_OTPS = {}
+
+# ইউজার কুলডাউন ও মেসেজ ট্র্যাকিং ডাটাবেস
+USER_COOLDOWNS = {}
+FETCH_COOLDOWNS = {}
+LAST_ASSIGNED_MSG = {} # ইউজারের চ্যাট মেসেজ আইডি ট্র্যাকার (অটো-ক্লিন করার জন্য)
+
+# ডিফল্ট দেশের তালিকা
+DEFAULT_COUNTRIES = {
+    "mali": {"name": "Mali", "flag": "🇲🇱", "price": "0.0010"},
+    "ethiopia": {"name": "Ethiopia", "flag": "🇪🇹", "price": "0.0010"},
+    "syria": {"name": "Syria", "flag": "🇸🇾", "price": "0.0010"},
+    "uzbekistan": {"name": "Uzbekistan", "flag": "🇺🇿", "price": "0.0010"},
+    "myanmar": {"name": "Myanmar", "flag": "🇲🇲", "price": "0.0010"},
+    "peru": {"name": "Peru", "flag": "🇵🇪", "price": "0.0010"}
+}
+
+def load_admins():
+    if os.path.exists(ADMINS_FILE):
+        with open(ADMINS_FILE, "r", encoding="utf-8") as f:
+            try: return json.load(f)
+            except: return [SUPER_ADMIN_ID]
+    return [SUPER_ADMIN_ID]
+
+def save_admins(admins):
+    if SUPER_ADMIN_ID not in admins: admins.append(SUPER_ADMIN_ID)
+    with open(ADMINS_FILE, "w", encoding="utf-8") as f:
+        json.dump(admins, f, ensure_ascii=False, indent=4)
+
+def is_admin(user_id):
+    return user_id in load_admins()
+
+def get_stock_count(service_type, country_code):
+    file_path = f"{service_type}_{country_code}.txt"
+    if os.path.exists(file_path):
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+            return len([l for l in lines if l.strip()])
+        except: return 0
+    return 0
+
+def load_countries(service_type):
+    file_path = FB_DATA_FILE if service_type == "fb" else WA_DATA_FILE
+    if os.path.exists(file_path):
+        with open(file_path, "r", encoding="utf-8") as f: return json.load(f)
+    return DEFAULT_COUNTRIES.copy()
+
+def save_countries(service_type, data):
+    file_path = FB_DATA_FILE if service_type == "fb" else WA_DATA_FILE
+    with open(file_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=4)
+
+def load_config():
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f: return json.load(f)
+    return {"otp_group_link": "https://t.me/your_otp_group_link", "support_username": "@For_Support11"}
+
+def save_config(config):
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=4)
+
+def load_stats():
+    if os.path.exists(STATS_FILE):
+        with open(STATS_FILE, "r", encoding="utf-8") as f: return json.load(f)
+    return {}
+
+def save_stats(stats):
+    with open(STATS_FILE, "w", encoding="utf-8") as f:
+        json.dump(stats, f, ensure_ascii=False, indent=4)
+
+def load_users():
+    if os.path.exists(USERS_FILE):
+        with open(USERS_FILE, "r", encoding="utf-8") as f: return json.load(f)
+    return []
+
+def save_user(user_id):
+    users = load_users()
+    if user_id not in users:
+        users.append(user_id)
+        with open(USERS_FILE, "w", encoding="utf-8") as f:
+            json.dump(users, f, ensure_ascii=False, indent=4)
+
+def load_traffic_stats():
+    if os.path.exists(TRAFFIC_FILE):
+        with open(TRAFFIC_FILE, "r", encoding="utf-8") as f:
+            try: return json.load(f)
+            except: return {}
+    return {}
+
+def save_traffic_stats(stats):
+    with open(TRAFFIC_FILE, "w", encoding="utf-8") as f:
+        json.dump(stats, f, ensure_ascii=False, indent=4)
+
+def log_traffic_hit(number):
+    """গ্রুপে আসা সফল ওটিপির নম্বর দেখে নিখুঁত কান্ট্রি কোড মিলিয়ে হিট কাউন্ট করে"""
+    stats = load_traffic_stats()
+    
+    # বটের বর্তমান সব দেশ লোড করে ডাইনামিক ট্র্যাকিং করা হবে
+    all_codes = set(list(load_countries("fb").keys()) + list(load_countries("wa").keys()))
+    
+    detected = "other"
+    num_clean = number.replace("+", "").strip()
+    
+    # নম্বরের সাথে মিলিয়ে কোড ফাইন্ড করা হচ্ছে
+    for code in all_codes:
+        if code in num_clean or code.replace("_", "") in num_clean:
+            detected = code
+            break
+            
+    stats[detected] = stats.get(detected, 0) + 1
+    save_traffic_stats(stats)
+
+def init_user_stats(user_id, stats):
+    u_id = str(user_id)
+    today = datetime.now().strftime("%Y-%m-%d")
+    if u_id not in stats: stats[u_id] = {}
+    if today not in stats[u_id]:
+        stats[u_id][today] = {"total_taken": 0, "code_received": 0, "valid": 0, "invalid": 0}
+    return today
+
+def update_stat(user_id, key, amount=1):
+    stats = load_stats()
+    today = init_user_stats(user_id, stats)
+    stats[str(user_id)][today][key] += amount
+    save_stats(stats)
+
+def main_menu_keyboard():
+    return ReplyKeyboardMarkup([
+        ["📞FB NUMBER", "📞WA NUMBER"],
+        ["🔐 Get 2FA", "📊 Traffic Check"],
+        ["📊 Status 📊", "⚡ Support & Admin ⚡"]
+    ], resize_keyboard=True)
+
+def cancel_reply_keyboard():
+    return ReplyKeyboardMarkup([["❌ Cancel Action"]], resize_keyboard=True)
+
+def fb_country_keyboard():
+    countries = load_countries("fb")
+    keyboard = []
+    row = []
+    for code, info in countries.items():
+        stock = get_stock_count("fb", code)
+        btn = InlineKeyboardButton(f"{info['flag']} {info['name']} ({stock})", callback_data=f"fbuser_{code}")
+        row.append(btn)
+        if len(row) == 2:
+            keyboard.append(row)
+            row = []
+    if row: keyboard.append(row)
+    return InlineKeyboardMarkup(keyboard)
+
+def wa_country_keyboard():
+    countries = load_countries("wa")
+    keyboard = []
+    for code, info in countries.items():
+        stock = get_stock_count("wa", code)
+        btn_text = f"✨ 𝐖𝐡𝐚𝐭𝐬𝐀𝐩𝐩 {info['name']} {info['flag']} ({stock}) ✨"
+        keyboard.append([InlineKeyboardButton(btn_text, callback_data=f"wauser_{code}")])
+    return InlineKeyboardMarkup(keyboard)
+
+def admin_main_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🟦 Facebook Numbers Dashboard", callback_data="admin_fb_menu")],
+        [InlineKeyboardButton("🟢 WhatsApp Numbers Dashboard", callback_data="admin_wa_menu")],
+        [InlineKeyboardButton("📢 Send Admin SMS (Broadcast)", callback_data="admin_broadcast_msg")]
+    ])
+
+def admin_fb_keyboard():
+    countries = load_countries("fb")
+    keyboard = []
+    row = []
+    for code, info in countries.items():
+        stock = get_stock_count("fb", code)
+        btn = InlineKeyboardButton(f"📥 FB: {info['name']} ({stock})", callback_data=f"upfb_{code}")
+        row.append(btn)
+        if len(row) == 2:
+            keyboard.append(row)
+            row = []
+    if row: keyboard.append(row)
+    keyboard.append([
+        InlineKeyboardButton("✨ Add FB Country", callback_data="add_menu_fb"),
+        InlineKeyboardButton("🗑️ Remove FB Country", callback_data="rem_menu_fb")
+    ])
+    keyboard.append([InlineKeyboardButton("🔙 Back to Main Dashboard", callback_data="admin_main_back")])
+    return InlineKeyboardMarkup(keyboard)
+
+def admin_wa_keyboard():
+    countries = load_countries("wa")
+    keyboard = []
+    row = []
+    for code, info in countries.items():
+        stock = get_stock_count("wa", code)
+        btn = InlineKeyboardButton(f"📥 WA: {info['name']} ({stock})", callback_data=f"upwa_{code}")
+        row.append(btn)
+        if len(row) == 2:
+            keyboard.append(row)
+            row = []
+    if row: keyboard.append(row)
+    keyboard.append([
+        InlineKeyboardButton("✨ Add WA Country", callback_data="add_menu_wa"),
+        InlineKeyboardButton("🗑️ Remove WA Country", callback_data="rem_menu_wa")
+    ])
+    keyboard.append([InlineKeyboardButton("🔙 Back to Main Dashboard", callback_data="admin_main_back")])
+    return InlineKeyboardMarkup(keyboard)
+
+def admin_remove_keyboard(service_type):
+    countries = load_countries(service_type)
+    keyboard = []
+    for code, info in countries.items():
+        keyboard.append([InlineKeyboardButton(f"❌ Delete {info['flag']} {info['name']}", callback_data=f"del_{service_type}_{code}")])
+    keyboard.append([InlineKeyboardButton("🔙 Back", callback_data=f"admin_{service_type}_menu")])
+    return InlineKeyboardMarkup(keyboard)
+
+def admin_panel_text():
+    return (
+        "⚙️ <b>Welcome to Premium Admin Dashboard</b>\n\n"
+        "👑 <b>অ্যাডমিন কন্ট্রোল প্যানেল গাইডলাইন:</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "🤖 এই ড্যাশবোর্ড থেকে বটের সমস্ত ডাটাবেস ও সেটিংস নিয়ন্ত্রণ করতে পারবেন।\n\n"
+        "🎯 <b>ফিচারসমূহ:</b>\n"
+        "🔹 <b>Facebook Dashboard:</b> দেশের নাম পরিচালনা ও ফাইল আপলোড।\n"
+        "🔹 <b>WhatsApp Dashboard:</b> দেশের নাম পরিচালনা ও ফাইল আপলোড।\n"
+        "🔹 <b>Admin SMS:</b> সকল ইউজারের কাছে এক ক্লিকে নোটিশ পাঠানো।\n\n"
+        "⚙️ <b>সেটিংস ও অ্যাডমিন কমান্ডস:</b>\n"
+        "   ➔ <code>/setgroup [গ্রুপ লিঙ্ক]</code>\n"
+        "   ➔ <code>/setsupport [ইউজারনেম]</code>\n"
+        "   ➔ <code>/addadmin [ইউজার আইডি]</code> (নতুন অ্যাডমিন)\n"
+        "   ➔ <code>/removeadmin [ইউজার আইডি]</code> (অ্যাডমিন রিমুভ)\n"
+        "   ➔ <code>/adminlist</code> (সক্রিয় অ্যাডমিনদের তালিকা)\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "👇 ম্যানেজ করতে নিচের যেকোনো একটি সার্ভিস সিলেক্ট করুন:"
+    )
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear() 
+    save_user(update.effective_user.id)
+    await update.message.reply_text(
+        "👋 <b>Welcome to MINI NUMBER BOT</b>\n\nনিচের কিবোর্ড থেকে আপনার প্রয়োজনীয় সার্ভিসটি বেছে নিন।",
+        parse_mode="HTML", reply_markup=main_menu_keyboard()
+    )
+
+async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    await update.message.reply_text(
+        "✅ Action Cancelled successfully.\n\nআপনি এখন নতুন কমান্ড দিতে পারবেন।",
+        parse_mode="HTML", reply_markup=main_menu_keyboard()
+    )
+
+async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    if is_admin(update.effective_user.id):
+        await update.message.reply_text(
+            admin_panel_text(), 
+            parse_mode="HTML", reply_markup=admin_main_keyboard()
+        )
+    else:
+        await update.message.reply_text("❌ আপনি এই বটের অ্যাডমিন নন।")
+
+async def add_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != SUPER_ADMIN_ID: return
+    if not context.args:
+        await update.message.reply_text("⚠️ ব্যবহার পদ্ধতি: `/addadmin [User_ID]`", parse_mode="Markdown")
+        return
+    try:
+        new_admin = int(context.args[0])
+        admins = load_admins()
+        if new_admin in admins:
+            await update.message.reply_text("ℹ️ এই ইউজারটি ইতিমধ্যেই অ্যাডমিন লিস্টে আছেন।")
+            return
+        admins.append(new_admin)
+        save_admins(admins)
+        await update.message.reply_text(f"🎉 <code>{new_admin}</code> সফলভাবে বটের নতুন অ্যাডমিন হিসেবে নিযুক্ত হয়েছেন।", parse_mode="HTML")
+    except ValueError:
+        await update.message.reply_text("❌ ভুল আইডি ফরম্যাট! অনুগ্রহ করে সঠিক সংখ্যা আইডি প্রদান করুন।")
+
+async def remove_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != SUPER_ADMIN_ID: return
+    if not context.args:
+        await update.message.reply_text("⚠️ ব্যবহার পদ্ধতি: `/removeadmin [User_ID]`", parse_mode="Markdown")
+        return
+    try:
+        target_admin = int(context.args[0])
+        if target_admin == SUPER_ADMIN_ID:
+            await update.message.reply_text("❌ আপনি নিজেকে অ্যাডমিন থেকে সরাতে পারবেন না।")
+            return
+        admins = load_admins()
+        if target_admin not in admins:
+            await update.message.reply_text("❌ এই ইউজারটি অ্যাডমিন লিস্টে নেই।")
+            return
+        admins.remove(target_admin)
+        save_admins(admins)
+        await update.message.reply_text(f"🗑️ <code>{target_admin}</code> কে অ্যাডমিন লিস্ট থেকে রিমুভ করা হয়েছে।", parse_mode="HTML")
+    except ValueError:
+        await update.message.reply_text("❌ ভুল আইডি ফরম্যাট।")
+
+async def admin_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id): return
+    admins = load_admins()
+    list_text = "👑 <b>Current Active Admins List:</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+    for i, adm in enumerate(admins, 1):
+        tag = " [👑 Main Owner]" if adm == SUPER_ADMIN_ID else ""
+        list_text += f"{i}. <code>{adm}</code>{tag}\n"
+    await update.message.reply_text(list_text, parse_mode="HTML")
+
+async def set_group_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id) or not context.args: return
+    config = load_config(); config["otp_group_link"] = context.args[0]; save_config(config)
+    await update.message.reply_text("✅ গ্রুপ লিঙ্ক আপডেট হয়েছে।")
+
+async def set_support_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id) or not context.args: return
+    new_support = context.args[0] if context.args[0].startswith("@") else "@" + context.args[0]
+    config = load_config(); config["support_username"] = new_support; save_config(config)
+    await update.message.reply_text("✅ সাপোর্ট আইডি আপডেট হয়েছে।")
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text
+    user_id = update.effective_user.id
+    
+    if text == "❌ Cancel Action" or text == "/cancel":
+        await cancel_command(update, context)
+        return
+
+    admin_state = context.user_data.get('admin_state')
+    
+    if is_admin(user_id) and admin_state == 'waiting_for_broadcast_msg':
+        context.user_data.clear()
+        users = load_users()
+        if not users:
+            await update.message.reply_text("❌ ডাটাবেসে কোনো সক্রিয় ইউজার খুঁজে পাওয়া যায়নি।", reply_markup=main_menu_keyboard())
+            return
+            
+        status_msg = await update.message.reply_text(f"⏳ <b>বটের সকল মেম্বারদের কাছে মেসেজ পাঠানো শুরু হচ্ছে...</b>", parse_mode="HTML")
+        
+        success_count = 0
+        fail_count = 0
+        
+        for u_id in users:
+            try:
+                await context.bot.send_message(chat_id=u_id, text=f"📢 <b>[MINI TEAM]</b>\n\n{text}", parse_mode="HTML")
+                success_count += 1
+                time.sleep(0.05)
+            except:
+                fail_count += 1
+                
+        await status_msg.edit_text(
+            f"🎉 <b>Admin SMS সম্পূর্ণ হয়েছে!</b>\n\n"
+            f"✅ সফলভাবে পাঠানো হয়েছে: <code>{success_count}</code> জন ইউজারকে\n"
+            f"❌ ব্যর্থ হয়েছে (ব্লক/অন্যান্য): <code>{fail_count}</code> জন",
+            parse_mode="HTML", reply_markup=main_menu_keyboard()
+        )
+        return
+
+    if is_admin(user_id) and admin_state in ['waiting_for_fb_country', 'waiting_for_wa_country']:
+        if "," not in text:
+            await update.message.reply_text(
+                "❌ ফরম্যাট ভুল! ঠিক এভাবে লিখুন: `Name, Flag` যেমন: `Bangladesh, 🇧🇩`"
+                "\n\n⚙️ প্রসেসটি বাতিল করতে নিচের বাটনে চাপুন বা /cancel লিখুন।",
+                reply_markup=cancel_reply_keyboard()
+            )
+            return
+            
+        service = "fb" if admin_state == 'waiting_for_fb_country' else "wa"
+        service_title = "Facebook" if service == "fb" else "WhatsApp"
+        
+        try:
+            c_name, c_flag = [x.strip() for x in text.split(",", 1)]
+            c_code = c_name.lower().replace(" ", "_")
+            
+            countries = load_countries(service)
+            countries[c_code] = {"name": c_name, "flag": c_flag, "price": "0.0010"}
+            save_countries(service, countries)
+            
+            context.user_data.clear()
+            await update.message.reply_text(
+                f"🎉 নতুন দেশ <b>{c_flag} {c_name}</b> সফলভাবে শুধুমাত্র <b>{service_title}</b> সেকশনে যুক্ত হয়েছে।", 
+                parse_mode="HTML", reply_markup=main_menu_keyboard()
+            )
+        except:
+            await update.message.reply_text("❌ টেকনিক্যাল সমস্যা হয়েছে। আবার চেষ্টা করুন।", reply_markup=main_menu_keyboard())
+        return
+
+    if is_admin(user_id) and context.user_data.get('upload_target'):
+        if text and not text.startswith("/"):
+            await update.message.reply_text("⚠️ আপনি ফাইল আপলোড স্টেটে আছেন। অনুগ্রহ করে টেক্সট ফাইল (.txt) পাঠান অথবা বাতিল করতে /cancel লিখুন।")
+            return
+
+    if text == "📞FB NUMBER":
+        await update.message.reply_text("🟦 <b>Choose Country for FB Number:</b>", parse_mode="HTML", reply_markup=fb_country_keyboard())
+    elif text == "📞WA NUMBER":
+        wa_notice = "━━━━━━━━━━━━━━━━━━━━\n🟢 𝐖𝐇𝐀𝐓𝐒𝐀𝐏𝐏 𝐍𝐔𝐌𝐁𝐄Ｒ 𝐒𝐄𝐂𝐓𝐈𝐎Ｎ 🟢\n━━━━━━━━━━━━━━━━━━━━\nনিচের তালিকা থেকে দেশ সিলেক্ট করুন:"
+        await update.message.reply_text(wa_notice, parse_mode="HTML", reply_markup=wa_country_keyboard())
+    
+    # 📊 ক্লিন ও ১০০% রিয়েল ট্রাফিক নোটিশ ডিজাইন
+    elif text == "📊 Traffic Check":
+        t_stats = load_traffic_stats()
+        total_hits = sum(t_stats.values())
+        
+        # বটের অ্যাক্টিভ দেশের লিস্ট মার্জ করা হচ্ছে
+        fb_countries = load_countries("fb")
+        wa_countries = load_countries("wa")
+        all_countries_info = {**fb_countries, **wa_countries}
+        
+        traffic_msg = "📊 <b>LIVE OTP TRAFFIC STATUS</b>\n"
+        traffic_msg += "◽────────────────◽\n"
+        
+        if total_hits == 0:
+            traffic_msg += "🚫 <i>ওটিপি গ্রুপে এখন পর্যন্ত কোনো ওটিপি আসেনি। লাইভ ট্রাফিক খালি!</i>\n"
+        else:
+            # রিয়েল রেশিও ডেটা প্রিন্ট
+            has_valid_traffic = False
+            for code, count in sorted(t_stats.items(), key=lambda item: item[1], reverse=True):
+                if code in all_countries_info:
+                    has_valid_traffic = True
+                    info = all_countries_info[code]
+                    pct = int((count / total_hits) * 100)
+                    
+                    # কমপ্যাক্ট ৩ লাইনের প্রোগ্রেস বার
+                    bars = int(pct / 10)
+                    progress_bar = "🔵" * bars + "⚪" * (10 - bars)
+                    traffic_msg += f"{info['flag']} <b>{info['name']}: {pct}%</b>\n`[{progress_bar}]`\n\n"
+            
+            if not has_valid_traffic and "other" in t_stats:
+                traffic_msg += f"🌐 <b>Other Country: 100%</b>\n`[🔵🔵🔵🔵🔵🔵🔵🔵🔵🔵]`\n\n"
+                
+        traffic_msg += "◽────────────────◽"
+        await update.message.reply_text(traffic_msg, parse_mode="HTML")
+
+    elif text == "📊 Status 📊":
+        stats = load_stats(); today = datetime.now().strftime("%Y-%m-%d"); u_id = str(user_id)
+        data = stats.get(u_id, {}).get(today, {"total_taken": 0, "code_received": 0, "valid": 0, "invalid": 0})
+        
+        status_text = (
+            f"⚡ <b>Today's Work Report</b> ⚡\n"
+            f"📅 Date: <code>{today}</code>\n"
+            f"◽────────────────◽\n"
+            f"📱 Total Requested: <code>{data['total_taken']}</code>\n"
+            f"🔑 Code Received: <code>{data['code_received']}</code>\n"
+            f"🟢 Status Valid: <code>{data['valid']}</code>\n"
+            f"🔴 Status Cancelled: <code>{data['invalid']}</code>\n"
+            f"◽────────────────◽"
+        )
+        await update.message.reply_text(status_text, parse_mode="HTML")
+    elif "Support" in text or "Admin" in text:
+        config = load_config()
+        await update.message.reply_text(f"🤖 <b>সাপোর্ট এডমিন:</b>\n📩 {config.get('support_username', '@For_Support11')}", parse_mode="HTML")
+    elif "Get 2FA" in text:
+        await update.message.reply_text(
+            "🛠️ <b>2FA Authentication Converter</b>\n\n💡 2FA key format:\n<code>ABCD EFGH IGK84 LM44</code>"
+            "\n\n🔙 মেনুতে ফিরতে /cancel লিখুন।", parse_mode="HTML"
+        )
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id): return
+    upload_target = context.user_data.get('upload_target')
+    if not upload_target or not update.message.document.file_name.endswith('.txt'):
+        await update.message.reply_text("❌ ভ্যালিড টার্গেট নেই অথবা ফাইলটি `.txt` নয়। বাতিল করতে /cancel লিখুন।")
+        return
+
+    file_path = f"{upload_target}.txt"
+    tg_file = await context.bot.get_file(update.message.document.file_id)
+    await tg_file.download_to_drive(file_path)
+
+    prefix, c_code = upload_target.split("_", 1)
+    await update.message.reply_text(
+        f"📥 <b>📂 Database Updated Successfully!</b>\n\n🌍 Country: <code>{c_code.upper()}</code>\n📈 Service: <code>{prefix.upper()} Number</code>", 
+        parse_mode="HTML", reply_markup=main_menu_keyboard()
+    )
+    context.user_data['upload_target'] = None
+
+async def handle_group_otp(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message.chat.type in ["group", "supergroup"] and update.message.text:
+        msg_text = update.message.text
+        current_time = time.time()
+        
+        for active_number in list(LIVE_OTPS.keys()):
+            clean_num = active_number.replace("+", "").replace(" ", "").strip()
+            if len(clean_num) >= 4:
+                last_four = clean_num[-4:]
+                clean_msg = msg_text.replace("+", "").replace(" ", "").strip()
+                
+                if last_four in clean_msg:
+                    # ওটিপি ম্যাচ হওয়া মাত্র রিয়েল ট্রাফিক কাউন্টার লগ হবে
+                    log_traffic_hit(active_number)
+                    otp_data = LIVE_OTPS[active_number]
+                    
+                    assign_time = otp_data.get("assign_time", current_time)
+                    if current_time - assign_time > 600:
+                        continue
+                    
+                    all_codes = re.findall(r'\b\d{1,4}\s?\d{1,4}\b|\b\d{3,8}\b', msg_text)
+                    otp_code = None
+                    
+                    for code in all_codes:
+                        clean_code = code.replace(" ", "")
+                        if 3 <= len(clean_code) <= 8 and clean_code != last_four and clean_code not in clean_num:
+                            otp_code = code.strip()
+                            break
+                    
+                    if not otp_code and all_codes:
+                        first_clean = all_codes[0].replace(" ", "")
+                        if 3 <= len(first_clean) <= 8:
+                            otp_code = all_codes[0].strip()
+                        
+                    if not otp_code:
+                        continue
+                        
+                    if "code" in otp_data and (otp_data["code"] == otp_code or otp_data.get("full_msg") == msg_text):
+                        break
+                        
+                    u_id = otp_data.get("user_id")
+                    
+                    LIVE_OTPS[active_number] = {
+                        "code": otp_code, 
+                        "full_msg": msg_text, 
+                        "user_id": u_id, 
+                        "shown": True, 
+                        "assign_time": assign_time
+                    }
+                    
+                    if u_id:
+                        try:
+                            update_stat(u_id, "code_received")
+                            update_stat(u_id, "valid")
+                            
+                            auto_response = (
+                                f"🎉 <b>[ OTP CODE RECEIVED ]</b>\n"
+                                f"◽────────────────◽\n"
+                                f"📱 Number: <code>{active_number}</code>\n"
+                                f"🔑 Code: ➔ <code>{otp_code}</code>\n\n"
+                                f"💬 Msg Feed:\n"
+                                f"<i>\"{msg_text}\"</i>\n"
+                                f"◽────────────────◽"
+                            )
+                            sent_otp_msg = await context.bot.send_message(
+                                chat_id=u_id, 
+                                text=auto_response, 
+                                parse_mode="HTML",
+                                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh Extra Code", callback_data=f"fetch_{active_number}")]] )
+                            )
+                            
+                            if u_id not in LAST_ASSIGNED_MSG:
+                                LAST_ASSIGNED_MSG[u_id] = []
+                            elif isinstance(LAST_ASSIGNED_MSG[u_id], int):
+                                LAST_ASSIGNED_MSG[u_id] = [LAST_ASSIGNED_MSG[u_id]]
+                            LAST_ASSIGNED_MSG[u_id].append(sent_otp_msg.message_id)
+                        except Exception as e: pass
+                    break
+
+async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query; user_id = query.from_user.id; data = query.data
+
+    if data == "cancel_action":
+        await query.answer()
+        context.user_data.clear()
+        await query.message.edit_text("✅ Process Cancelled.")
+        await query.message.reply_text("প্রধান মেনু রিফ্রেশ করা হলো।", reply_markup=main_menu_keyboard())
+        return
+
+    if data == "admin_broadcast_msg":
+        await query.answer()
+        context.user_data['admin_state'] = 'waiting_for_broadcast_msg'
+        await query.message.reply_text(
+            "📢 <b>Admin SMS প্যানেল চালু হয়েছে।</b>\n\n"
+            "ইউজারদের কাছে যে নোটিশটি পাঠাতে চান, তা লিখে সেন্ড করুন।",
+            parse_mode="HTML", reply_markup=cancel_reply_keyboard()
+        )
+        return
+
+    if data == "admin_fb_menu":
+        await query.answer()
+        await query.message.edit_text("🟦 <b>Facebook Number Upload Dashboard</b>\n\nফাইল লোড, নতুন দেশ অ্যাড বা ডিলিট করতে অপশন বেছে নিন:", parse_mode="HTML", reply_markup=admin_fb_keyboard())
+        return
+    elif data == "admin_wa_menu":
+        await query.answer()
+        await query.message.edit_text("🟢 <b>WhatsApp Number Upload Dashboard</b>\n\nফাইল লোড, নতুন দেশ অ্যাড বা ডিলিট করতে অপশন বেছে নিন:", parse_mode="HTML", reply_markup=admin_wa_keyboard())
+        return
+    elif data == "admin_main_back":
+        await query.answer()
+        await query.message.edit_text(admin_panel_text(), parse_mode="HTML", reply_markup=admin_main_keyboard())
+        return
+
+    elif data == "add_menu_fb":
+        await query.answer()
+        context.user_data['admin_state'] = 'waiting_for_fb_country'
+        await query.message.reply_text(
+            "📝 <b>Facebook</b> সেকশনের জন্য নতুন দেশের নাম ও ফ্ল্যাগ পাঠান:\n\n"
+            "ফরম্যাট: `Name, Flag` \nযেমন: `Bangladesh, 🇧🇩`", 
+            parse_mode="HTML", reply_markup=cancel_reply_keyboard()
+        )
+        return
+    elif data == "add_menu_wa":
+        await query.answer()
+        context.user_data['admin_state'] = 'waiting_for_wa_country'
+        await query.message.reply_text(
+            "📝 <b>WhatsApp</b> সেকশনের জন্য নতুন দেশের নাম ও ফ্ল্যাগ পাঠান:\n\n"
+            "ফরম্যাট: `Name, Flag` \nযেমন: `India, 🇮🇳`", 
+            parse_mode="HTML", reply_markup=cancel_reply_keyboard()
+        )
+        return
+
+    elif data == "rem_menu_fb":
+        await query.answer()
+        await query.message.edit_text("🗑️ <b>Remove Facebook Country List</b>", parse_mode="HTML", reply_markup=admin_remove_keyboard("fb"))
+        return
+    elif data == "rem_menu_wa":
+        await query.answer()
+        await query.message.edit_text("🗑️ <b>Remove WhatsApp Country List</b>", parse_mode="HTML", reply_markup=admin_remove_keyboard("wa"))
+        return
+
+    elif data.startswith("upfb_"):
+        await query.answer()
+        context.user_data['upload_target'] = f"fb_{data.replace('upfb_', '')}"
+        await query.message.reply_text("📥 এখন <b>Facebook</b> নম্বরের <code>.txt</code> ফাইলটি সেন্ড করুন।", parse_mode="HTML", reply_markup=cancel_reply_keyboard())
+        return
+    elif data.startswith("upwa_"):
+        await query.answer()
+        context.user_data['upload_target'] = f"wa_{data.replace('upwa_', '')}"
+        await query.message.reply_text("📥 এখন <b>WhatsApp</b> নম্বরের <code>.txt</code> ফাইলটি সেন্ড করুন।", parse_mode="HTML", reply_markup=cancel_reply_keyboard())
+        return
+
+    elif data.startswith("del_fb_") or data.startswith("del_wa_"):
+        await query.answer()
+        parts = data.split("_")
+        service = parts[1] 
+        target_code = "_".join(parts[2:])
+        
+        countries = load_countries(service)
+        if target_code in countries:
+            deleted_name = countries[target_code]['name']
+            del countries[target_code]
+            save_countries(service, countries)
+            try: os.remove(f"{service}_{target_code}.txt")
+            except: pass
+            await query.message.edit_text(f"🗑️ <b>{deleted_name}</b> সফলভাবে শুধুমাত্র {service.upper()} থেকে ডিলিট হয়েছে।", reply_markup=admin_remove_keyboard(service))
+        return
+
+    elif data.startswith("fbuser_") or data.startswith("wauser_") or data.startswith("switch_"):
+        if not is_admin(user_id):
+            current_time = time.time()
+            last_time = USER_COOLDOWNS.get(user_id, 0)
+            elapsed = current_time - last_time
+            
+            if elapsed < 10.0:
+                remaining = int(10.0 - elapsed)
+                await query.answer(text=f"⏳ Please wait {remaining}s before requesting a new number!", show_alert=True)
+                return
+            USER_COOLDOWNS[user_id] = current_time
+
+        await query.answer()
+        if data.startswith("switch_"):
+            parts = data.split("_")
+            type_prefix = parts[1] 
+            c_code = parts[2]
+        else:
+            type_prefix = "fb" if "fbuser_" in data else "wa"
+            c_code = data.split("_")[-1]
+
+        file_path = f"{type_prefix}_{c_code}.txt"
+        countries = load_countries(type_prefix)
+
+        if not os.path.exists(file_path):
+            await query.message.reply_text(f"❌ {countries.get(c_code, {}).get('name', c_code)} স্টকে কোনো নম্বর নেই।")
+            return
+
+        with open(file_path, 'r', encoding='utf-8') as f: lines = f.readlines()
+        cleaned_lines = [l for l in lines if l.strip()]
+
+        if not cleaned_lines:
+            await query.message.reply_text("❌ এই দেশের নম্বর শেষ হয়ে গেছে।")
+            return
+
+        first_line = cleaned_lines[0].strip()
+        number = first_line.split(",")[0] if "," in first_line else first_line
+        static_otp = first_line.split(",")[1] if "," in first_line and first_line.split(",")[1] != "none" else None
+
+        if data.startswith("switch_"): update_stat(user_id, "invalid")
+        update_stat(user_id, "total_taken")
+        
+        type_title = "Facebook" if type_prefix == "fb" else "WhatsApp"
+        
+        LIVE_OTPS[number] = {"user_id": user_id, "shown": False, "assign_time": time.time(), "service_title": type_title}
+        if static_otp: LIVE_OTPS[number].update({"code": static_otp, "full_msg": f"{static_otp} is code."})
+
+        if user_id in LAST_ASSIGNED_MSG:
+            msg_ids = LAST_ASSIGNED_MSG[user_id]
+            if isinstance(msg_ids, int): msg_ids = [msg_ids]
+            for m_id in msg_ids:
+                try: await context.bot.delete_message(chat_id=user_id, message_id=m_id)
+                except: pass
+            LAST_ASSIGNED_MSG[user_id] = []
+
+        response = (
+            f"📱 <b>NUMBER ASSIGNED !</b>\n"
+            f"◽────────────────◽\n"
+            f"🌐 Service: <code>{type_title}</code>\n"
+            f"🌍 Country: {countries[c_code]['flag']} {countries[c_code]['name']}\n"
+            f"📞 Number: <code>{number}</code>\n"
+            f"◽────────────────◽\n"
+            f"💡 কোড অটোমেটিক চলে আসবে, রিফ্রেশ বাটনে চাপ দেওয়ার দরকার নেই।"
+        )
+        
+        config = load_config()
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Switch Number", callback_data=f"switch_{type_prefix}_{c_code}"),
+             InlineKeyboardButton("⚡ Manual Search ⚡", callback_data=f"fetch_{number}")],
+            [InlineKeyboardButton("👥 Join OTP Group 👥", url=config.get("otp_group_link"))]
+        ])
+        
+        sent_msg = await query.message.reply_text(response, parse_mode="HTML", reply_markup=kb)
+        
+        if user_id not in LAST_ASSIGNED_MSG: LAST_ASSIGNED_MSG[user_id] = []
+        elif isinstance(LAST_ASSIGNED_MSG[user_id], int): LAST_ASSIGNED_MSG[user_id] = [LAST_ASSIGNED_MSG[user_id]]
+        LAST_ASSIGNED_MSG[user_id].append(sent_msg.message_id)
+        
+        remaining_data = cleaned_lines[1:]
+        with open(file_path, 'w', encoding='utf-8') as f: f.writelines(remaining_data)
+            
+        if len(remaining_data) == 0:
+            all_admins = load_admins()
+            for admin_to_notify in all_admins:
+                try:
+                    await context.bot.send_message(
+                        chat_id=admin_to_notify,
+                        text=f"🚨 <b>[ STOCK-OUT ALERT ]</b>\n\n"
+                             f"⚠️ <b>{type_title}</b> সেকশনের <b>{countries[c_code]['flag']} {countries[c_code]['name']}</b> এর নম্বর স্টক শেষ হয়ে গেছে!\n"
+                             f"📥 অনুগ্রহ করে দ্রুত নতুন ফাইল লোড করুন।",
+                        parse_mode="HTML"
+                    )
+                except: pass
+
+    elif data.startswith("fetch_"):
+        number = data.split("_")[1]
+        current_time = time.time()
+        
+        if not is_admin(user_id):
+            last_fetch = FETCH_COOLDOWNS.get(user_id, 0)
+            fetch_elapsed = current_time - last_fetch
+            
+            if fetch_elapsed < 10.0:
+                remaining_fetch = int(10.0 - fetch_elapsed)
+                await query.answer(text=f"⏳ Please wait {remaining_fetch}s before searching again!", show_alert=True)
+                return
+            FETCH_COOLDOWNS[user_id] = current_time
+        
+        await query.answer()
+        
+        if number in LIVE_OTPS and isinstance(LIVE_OTPS[number], dict):
+            otp_data = LIVE_OTPS[number]
+            if time.time() - otp_data.get("assign_time", time.time()) > 600:
+                err_msg = await query.message.reply_text("❌ <b>Session Expired (10 mins over)!</b>", parse_mode="HTML")
+                if user_id not in LAST_ASSIGNED_MSG: LAST_ASSIGNED_MSG[user_id] = []
+                LAST_ASSIGNED_MSG[user_id].append(err_msg.message_id)
+                return
+                
+            if "code" in otp_data and not otp_data.get("shown", False):
+                update_stat(user_id, "code_received"); update_stat(user_id, "valid")
+                LIVE_OTPS[number]["shown"] = True 
+                
+                success_msg = await query.message.reply_text(
+                    f"🎉 <b>[ CODE RECEIVED ]</b>\n"
+                    f"◽────────────────◽\n"
+                    f"📱 Number: <code>{number}</code>\n"
+                    f"🔑 Code: ➔ <code>{otp_data['code']}</code>\n\n"
+                    f"💬 Msg: <i>\"{otp_data['full_msg']}\"</i>", 
+                    parse_mode="HTML", 
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh Code", callback_data=query.data)]]))
+                if user_id not in LAST_ASSIGNED_MSG: LAST_ASSIGNED_MSG[user_id] = []
+                LAST_ASSIGNED_MSG[user_id].append(success_msg.message_id)
+                return
+                
+        not_found_msg = await query.message.reply_text(
+            f"📡 <b>[ Searching for OTP Code... ]</b>\n"
+            f"◽────────────────◽\n"
+            f"❌ <b>কোডটি এখনো ওটিপি গ্রুপে এসে পৌঁছায়নি।</b>\n\n"
+            f"💡 অ্যাপে সেন্ড বাটন চেপে থাকলে কোড আসা মাত্রই বটের স্ক্রিনে অটোমেটিক চলে আসবে।", 
+            parse_mode="HTML", 
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Search Again Later", callback_data=query.data)]])
+        )
+        if user_id not in LAST_ASSIGNED_MSG: LAST_ASSIGNED_MSG[user_id] = []
+        LAST_ASSIGNED_MSG[user_id].append(not_found_msg.message_id)
+
+if __name__ == '__main__':
+    application = ApplicationBuilder().token("8988161131:AAF3UFn27aNONSEpu-ynPMBHSmxyzli6ENI").build()
+    
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("cancel", cancel_command))
+    application.add_handler(CommandHandler("admin", admin_panel))
+    application.add_handler(MessageHandler(filters.Regex(r'^\.$'), admin_panel)) 
+    
+    application.add_handler(CommandHandler("addadmin", add_admin))
+    application.add_handler(CommandHandler("removeadmin", remove_admin))
+    application.add_handler(CommandHandler("adminlist", admin_list))
+    
+    application.add_handler(CommandHandler("setgroup", set_group_link))
+    application.add_handler(CommandHandler("setsupport", set_support_link))
+    
+    application.add_handler(MessageHandler(filters.TEXT & filters.ChatType.PRIVATE, handle_message))
+    application.add_handler(MessageHandler(filters.TEXT & (filters.ChatType.GROUPS | filters.ChatType.SUPERGROUP), handle_group_otp))
+    application.add_handler(MessageHandler(filters.Document.ALL & filters.ChatType.PRIVATE, handle_document))
+    
+    application.add_handler(CallbackQueryHandler(handle_callback_query))
+    
+    application.run_polling()
+EOF
